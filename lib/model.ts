@@ -12,10 +12,18 @@
 //                category. Each live ratio is winsorised at 5x first: past
 //                the 95th percentile a ratio says more about a tiny TVL
 //                denominator than about launch pricing (one live protocol
-//                sits at 400x on $6.6M of TVL). Categories with fewer than
-//                5 live comparables are shrunk toward the all-market median
-//                and flagged low confidence; the row carries the comparable
-//                count so a reader can see how much to trust the multiple.
+//                sits at 400x on $6.6M of TVL). Every category multiple is
+//                then shrunk toward the all-market median with a prior of
+//                PRIOR=9 phantom comparables: used = (n*raw + 9*global) /
+//                (n + 9). The prior is set where the board's own confidence
+//                scale turns "high" (10 comparables): below that, a
+//                category's own median never outweighs the market prior.
+//                A category priced by a single comparable keeps only a
+//                tenth of its own signal (Risk Curators: raw x2.975
+//                becomes x0.450), while a 15-comparable category keeps
+//                five eighths of its. The row carries both the raw and the
+//                used multiple plus the comparable count, so the shrinkage
+//                is on the face of the board, not buried in a footnote.
 //   growthAdj  = 1 + clamp(change_7d, -30, +50) / 100 * 0.4, so one hot or
 //                cold week moves value by at most -12% / +20%.
 //   ageAdj     = a small step factor for how long the protocol has run with
@@ -51,6 +59,7 @@ export interface Snap {
 
 export const BOARD_SIZE = 220;
 export const SHRINK_BELOW = 5;
+export const PRIOR = 9;
 export const RATIO_CAP = 5;
 const GROWTH_LO = -30;
 const GROWTH_HI = 50;
@@ -69,6 +78,7 @@ function median(sorted: number[]): number {
 
 export interface MultipleInfo {
   multiple: number;
+  rawMultiple: number;
   comps: number;
   confidence: 'high' | 'medium' | 'low';
   shrunk: boolean;
@@ -95,14 +105,13 @@ export function categoryMultiples(snap: Snap): { byCat: Map<string, MultipleInfo
     arr.sort((a, b) => a - b);
     const catMedian = median(arr);
     const n = arr.length;
-    if (n >= SHRINK_BELOW) {
-      byCat.set(key, { multiple: catMedian, comps: n, confidence: n >= 10 ? 'high' : 'medium', shrunk: false });
-    } else {
-      // Shrink a thin category toward the all-market median, weighted by how
-      // many comparables it actually has: mult = (n*cat + (5-n)*global) / 5.
-      const shrunkMult = (n * catMedian + (SHRINK_BELOW - n) * globalMedian) / SHRINK_BELOW;
-      byCat.set(key, { multiple: shrunkMult, comps: n, confidence: 'low', shrunk: true });
-    }
+    // Shrink every category toward the all-market median with a prior of
+    // PRIOR phantom comparables at the global median. Thin categories move
+    // a lot, deep categories barely move; the raw median rides along so a
+    // reader can see exactly how much shrinkage each row took.
+    const used = (n * catMedian + PRIOR * globalMedian) / (n + PRIOR);
+    const confidence = n >= 10 ? 'high' : n >= SHRINK_BELOW ? 'medium' : 'low';
+    byCat.set(key, { multiple: used, rawMultiple: catMedian, comps: n, confidence, shrunk: n < 10 });
   }
   return { byCat, globalMedian, liveCount };
 }
@@ -135,6 +144,7 @@ export interface Scored {
   p: Proto;
   implied: number;
   multiple: number;
+  rawMultiple: number;
   comps: number;
   confidence: string;
   shrunk: boolean;
@@ -150,12 +160,12 @@ export function scoreAll(snap: Snap): { scored: Scored[]; globalMedian: number; 
   const scored: Scored[] = [];
   for (const p of snap.protocols) {
     if (!recordsNoToken(p)) continue;
-    const info = byCat.get(p.category ?? '') ?? { multiple: globalMedian, comps: 0, confidence: 'low' as const, shrunk: true };
+    const info = byCat.get(p.category ?? '') ?? { multiple: globalMedian, rawMultiple: globalMedian, comps: 0, confidence: 'low' as const, shrunk: true };
     const gf = growthFactor(p.change_7d);
     const age = ageInDays(snap.as_of, p.listed_at);
     const af = ageFactor(age);
     const implied = Math.max(1, Math.round(p.tvl_usd * info.multiple * gf * af));
-    scored.push({ p, implied, multiple: info.multiple, comps: info.comps, confidence: info.confidence, shrunk: info.shrunk, gFactor: gf, aFactor: af, ageDays: age, onWatchlist: watch.has(p.slug) });
+    scored.push({ p, implied, multiple: info.multiple, rawMultiple: info.rawMultiple, comps: info.comps, confidence: info.confidence, shrunk: info.shrunk, gFactor: gf, aFactor: af, ageDays: age, onWatchlist: watch.has(p.slug) });
   }
   return { scored, globalMedian, liveCount, preCount: scored.length };
 }
@@ -320,6 +330,7 @@ export interface BoardRow {
   age_days: number | null;
   implied_value_usd: number;
   multiple: number;
+  raw_multiple: number;
   comps: number;
   confidence: string;
   watchlist: boolean;
@@ -357,6 +368,7 @@ export function buildBoard(snap: Snap): Board {
     age_days: s.ageDays,
     implied_value_usd: s.implied,
     multiple: round4(s.multiple),
+    raw_multiple: round4(s.rawMultiple),
     comps: s.comps,
     confidence: s.confidence,
     watchlist: s.onWatchlist,
@@ -390,6 +402,7 @@ export function dataScript(board: Board): string {
   const rows = board.rows.map((r) => [
     r.rank, r.slug, r.name, r.category ?? '', r.tvl_usd, r.change_7d, r.implied_value_usd,
     r.multiple, r.comps, r.confidence, r.watchlist ? 1 : 0, r.age_days, r.chains.join('/'), r.verdict, r.farm_steps,
+    r.raw_multiple,
   ]);
   return 'window.RADAR=' + JSON.stringify({ meta: board.meta, rows }) + ';\n';
 }
