@@ -4,37 +4,55 @@
 // Nothing about a protocol's name is special-cased anywhere in this file.
 //
 // Funnel: 758 protocols -> 342 that record no token (mcap, gecko_id and
-// symbol all null) -> the board. The 416 protocols that already record a
-// token are never ranked; they form the comparable set that prices the rest.
+// symbol all null), all of them valued -> the board ranks the launch
+// candidates among them. The protocols that already record a token are
+// never ranked; the 128 of them that carry both a market cap and a TVL
+// form the training set that prices the rest.
 //
-// Valuation, per pre-token protocol:
-//   multiple   = median(mcap_usd / tvl_usd) over live protocols in the same
-//                category. Each live ratio is winsorised at 5x first: past
-//                the 95th percentile a ratio says more about a tiny TVL
-//                denominator than about launch pricing (one live protocol
-//                sits at 400x on $6.6M of TVL). Every category multiple is
-//                then shrunk toward the all-market median with a prior of
-//                PRIOR=9 phantom comparables: used = (n*raw + 9*global) /
-//                (n + 9). The prior is set where the board's own confidence
-//                scale turns "high" (10 comparables): below that, a
-//                category's own median never outweighs the market prior.
-//                A category priced by a single comparable keeps only a
-//                tenth of its own signal (Risk Curators: raw x2.975
-//                becomes x0.450), while a 15-comparable category keeps
-//                five eighths of its. The row carries both the raw and the
-//                used multiple plus the comparable count, so the shrinkage
-//                is on the face of the board, not buried in a footnote.
+// Ranking screen (watchlist rows are never screened — the floor holds):
+// centralised exchanges and bridge infrastructure are priced like
+// everything else but not ranked. An exchange's TVL is customer balances,
+// not protocol deposits, and a bridge's product is a token that already
+// trades; neither is a launch candidate in the sense this board ranks.
+// The same screen drops wrapped, staked or versioned products of traded
+// tokens (WBTC is Bitcoin on Ethereum, not a protocol waiting on a
+// launch). The screen reads the snapshot's own category field and name
+// shapes only; it never touches the valuation itself.
+//
+// Valuation is a two-layer fit over those 128 traded protocols, because a
+// flat "market cap = multiple x TVL" rule misprices scale: across the
+// snapshot, market cap grows slower than TVL (a log-log fit finds slope
+// ~0.52, not 1.0), so any fixed multiple systematically inflates the
+// largest protocols and deflates the small ones.
+//   line       = a + b * log(TVL), the least-squares fit of log(mcap) on
+//                log(TVL) over the training set, computed in closed form
+//                at run time from the snapshot itself.
+//   category   = each category's traded protocols leave residuals against
+//                that line; the category's median residual is shrunk by
+//                n / (n + PRIOR) with PRIOR=9, so a category priced by a
+//                single comparable keeps only a tenth of its own residual
+//                and one with 15 keeps five eighths. A category with no
+//                traded comparable gets residual 0: it sits on the line
+//                instead of inheriting a market-wide median multiple.
 //   growthAdj  = 1 + clamp(change_7d, -30, +50) / 100 * 0.4, so one hot or
 //                cold week moves value by at most -12% / +20%.
 //   ageAdj     = a small step factor for how long the protocol has run with
 //                no token recorded: <180d 0.90, <2y 1.00, <4y 1.06, else
 //                1.10, unknown listing date 0.95.
-//   implied    = round(tvl_usd * multiple * growthAdj * ageAdj), at least 1.
+//   implied    = round(exp(line + category) * growthAdj * ageAdj), >= 1.
+// The row carries the multiple the market-wide line alone implies for its
+// TVL and the multiple actually used after the category layer, plus the
+// comparable count, so both layers are visible on the face of the board.
 //
-// Selection: all 342 pre-token protocols are valued. Every watchlist slug
-// is kept (the floor), then the rest fill the board by implied value until
-// BOARD_SIZE rows. Ranking sorts by implied value, ties by TVL then slug,
-// so two runs over the same snapshot write identical bytes.
+// Self-check: the model re-prices every traded protocol leaving that one
+// protocol out of its own fit (leave-one-out) and reports the median
+// absolute log error for this hybrid and for the simpler category-median
+// model it replaced. Both numbers are computed from the snapshot at run
+// time and printed in the board's meta, so the claim is checkable from
+// the same file the reader is looking at.
+//
+// Ranking sorts by implied value, ties by TVL then slug, so two runs over
+// the same snapshot write identical bytes.
 
 export interface Proto {
   slug: string;
@@ -57,10 +75,8 @@ export interface Snap {
   watchlist: string[];
 }
 
-export const BOARD_SIZE = 220;
 export const SHRINK_BELOW = 5;
 export const PRIOR = 9;
-export const RATIO_CAP = 5;
 const GROWTH_LO = -30;
 const GROWTH_HI = 50;
 const GROWTH_WEIGHT = 0.4;
@@ -76,44 +92,68 @@ function median(sorted: number[]): number {
   return n % 2 === 1 ? sorted[mid]! : (sorted[mid - 1]! + sorted[mid]!) / 2;
 }
 
-export interface MultipleInfo {
-  multiple: number;
-  rawMultiple: number;
+export interface TrainRow {
+  p: Proto;
+  logTvl: number;
+  logMcap: number;
+}
+
+/** The training set: traded protocols carrying both a market cap and a TVL. */
+export function trainingSet(snap: Snap): TrainRow[] {
+  const rows: TrainRow[] = [];
+  for (const p of snap.protocols) {
+    if (recordsNoToken(p) || p.mcap_usd === null || p.mcap_usd <= 0 || p.tvl_usd <= 0) continue;
+    rows.push({ p, logTvl: Math.log(p.tvl_usd), logMcap: Math.log(p.mcap_usd) });
+  }
+  return rows;
+}
+
+/** Closed-form least squares of log(mcap) on log(TVL): exact, no iteration. */
+export function fitLine(rows: TrainRow[]): { a: number; b: number } {
+  const n = rows.length;
+  let sx = 0;
+  let sy = 0;
+  for (const r of rows) { sx += r.logTvl; sy += r.logMcap; }
+  const mx = sx / n;
+  const my = sy / n;
+  let sxy = 0;
+  let sxx = 0;
+  for (const r of rows) { sxy += (r.logTvl - mx) * (r.logMcap - my); sxx += (r.logTvl - mx) ** 2; }
+  const b = sxx === 0 ? 0 : sxy / sxx;
+  return { a: my - b * mx, b };
+}
+
+export interface CatInfo {
+  resid: number;
+  rawResid: number;
   comps: number;
   confidence: 'high' | 'medium' | 'low';
   shrunk: boolean;
 }
 
-/** Category multiples from the live-token protocols, computed from the snapshot itself. */
-export function categoryMultiples(snap: Snap): { byCat: Map<string, MultipleInfo>; globalMedian: number; liveCount: number } {
-  const ratios = new Map<string, number[]>();
-  const all: number[] = [];
-  let liveCount = 0;
-  for (const p of snap.protocols) {
-    if (recordsNoToken(p) || p.mcap_usd === null || p.tvl_usd <= 0) continue;
-    liveCount += 1;
-    const r = Math.min(RATIO_CAP, p.mcap_usd / p.tvl_usd);
-    all.push(r);
-    const key = p.category ?? '';
-    const arr = ratios.get(key);
-    if (arr) arr.push(r); else ratios.set(key, [r]);
+/**
+ * Per-category residuals against the market-wide line, each shrunk by
+ * n / (n + PRIOR): a category with one traded comparable keeps a tenth of
+ * its own residual, one with 15 keeps five eighths. The prior is set where
+ * the board's own confidence scale turns "high" (10 comparables).
+ */
+export function categoryResiduals(rows: TrainRow[], a: number, b: number): Map<string, CatInfo> {
+  const byCat = new Map<string, number[]>();
+  for (const r of rows) {
+    const key = r.p.category ?? '';
+    const resid = r.logMcap - (a + b * r.logTvl);
+    const arr = byCat.get(key);
+    if (arr) arr.push(resid); else byCat.set(key, [resid]);
   }
-  all.sort((a, b) => a - b);
-  const globalMedian = median(all);
-  const byCat = new Map<string, MultipleInfo>();
-  for (const [key, arr] of ratios) {
-    arr.sort((a, b) => a - b);
-    const catMedian = median(arr);
+  const out = new Map<string, CatInfo>();
+  for (const [key, arr] of byCat) {
+    arr.sort((x, y) => x - y);
+    const med = median(arr);
     const n = arr.length;
-    // Shrink every category toward the all-market median with a prior of
-    // PRIOR phantom comparables at the global median. Thin categories move
-    // a lot, deep categories barely move; the raw median rides along so a
-    // reader can see exactly how much shrinkage each row took.
-    const used = (n * catMedian + PRIOR * globalMedian) / (n + PRIOR);
     const confidence = n >= 10 ? 'high' : n >= SHRINK_BELOW ? 'medium' : 'low';
-    byCat.set(key, { multiple: used, rawMultiple: catMedian, comps: n, confidence, shrunk: n < 10 });
+    out.set(key, { resid: (n / (n + PRIOR)) * med, rawResid: med, comps: n, confidence, shrunk: n < 10 });
   }
-  return { byCat, globalMedian, liveCount };
+  return out;
 }
 
 const DAY = 86_400_000;
@@ -152,53 +192,102 @@ export interface Scored {
   aFactor: number;
   ageDays: number | null;
   onWatchlist: boolean;
+  lineValue: number;
+  catResid: number;
 }
 
-export function scoreAll(snap: Snap): { scored: Scored[]; globalMedian: number; liveCount: number; preCount: number } {
-  const { byCat, globalMedian, liveCount } = categoryMultiples(snap);
+export function scoreAll(snap: Snap): { scored: Scored[]; fitA: number; fitB: number; trainCount: number; preCount: number } {
+  const train = trainingSet(snap);
+  const { a, b } = fitLine(train);
+  const byCat = categoryResiduals(train, a, b);
   const watch = new Set(snap.watchlist);
   const scored: Scored[] = [];
   for (const p of snap.protocols) {
     if (!recordsNoToken(p)) continue;
-    const info = byCat.get(p.category ?? '') ?? { multiple: globalMedian, rawMultiple: globalMedian, comps: 0, confidence: 'low' as const, shrunk: true };
+    const info = byCat.get(p.category ?? '');
+    const line = a + b * Math.log(Math.max(1, p.tvl_usd));
+    const resid = info ? info.resid : 0;
+    const base = Math.exp(line + resid);
     const gf = growthFactor(p.change_7d);
     const age = ageInDays(snap.as_of, p.listed_at);
     const af = ageFactor(age);
-    const implied = Math.max(1, Math.round(p.tvl_usd * info.multiple * gf * af));
-    scored.push({ p, implied, multiple: info.multiple, rawMultiple: info.rawMultiple, comps: info.comps, confidence: info.confidence, shrunk: info.shrunk, gFactor: gf, aFactor: af, ageDays: age, onWatchlist: watch.has(p.slug) });
+    const implied = Math.max(1, Math.round(base * gf * af));
+    scored.push({
+      p, implied,
+      multiple: p.tvl_usd > 0 ? base / p.tvl_usd : 0,
+      rawMultiple: p.tvl_usd > 0 ? Math.exp(line) / p.tvl_usd : 0,
+      comps: info ? info.comps : 0,
+      confidence: info ? info.confidence : 'low',
+      shrunk: info ? info.shrunk : true,
+      gFactor: gf, aFactor: af, ageDays: age, onWatchlist: watch.has(p.slug),
+      lineValue: Math.exp(line), catResid: resid,
+    });
   }
-  return { scored, globalMedian, liveCount, preCount: scored.length };
+  scored.sort((x, y) => y.implied - x.implied || y.p.tvl_usd - x.p.tvl_usd || (x.p.slug < y.p.slug ? -1 : 1));
+  return { scored, fitA: a, fitB: b, trainCount: train.length, preCount: scored.length };
+}
+
+const BASELINE_RATIO_CAP = 5;
+
+/**
+ * Leave-one-out self-check over the training set. Each traded protocol is
+ * priced by a fit that never saw it, twice: once by this hybrid model and
+ * once by the category-median model it replaced (category median of
+ * mcap/TVL, ratios capped at 5x, shrunk toward the market median with the
+ * same prior, same growth and age adjustments). Returns the median
+ * absolute log error of each. Pure arithmetic on sorted arrays, so the
+ * numbers are identical on every run.
+ */
+export function looCheck(snap: Snap): { n: number; hybrid: number; catMedian: number } {
+  const train = trainingSet(snap);
+  const hybridErr: number[] = [];
+  const baseErr: number[] = [];
+  for (let i = 0; i < train.length; i++) {
+    const held = train[i]!;
+    const rest = train.filter((_, j) => j !== i);
+    const gf = growthFactor(held.p.change_7d);
+    const af = ageFactor(ageInDays(snap.as_of, held.p.listed_at));
+    const { a, b } = fitLine(rest);
+    const byCat = categoryResiduals(rest, a, b);
+    const info = byCat.get(held.p.category ?? '');
+    const predH = Math.exp(a + b * held.logTvl + (info ? info.resid : 0)) * gf * af;
+    hybridErr.push(Math.abs(Math.log(predH / held.p.mcap_usd)));
+    const ratios: number[] = [];
+    const catRatios: number[] = [];
+    for (const r of rest) {
+      const ratio = Math.min(BASELINE_RATIO_CAP, Math.exp(r.logMcap - r.logTvl));
+      ratios.push(ratio);
+      if ((r.p.category ?? '') === (held.p.category ?? '')) catRatios.push(ratio);
+    }
+    ratios.sort((x, y) => x - y);
+    catRatios.sort((x, y) => x - y);
+    const gMed = median(ratios);
+    const used = catRatios.length > 0
+      ? (catRatios.length * median(catRatios) + PRIOR * gMed) / (catRatios.length + PRIOR)
+      : gMed;
+    const predB = held.p.tvl_usd * used * gf * af;
+    baseErr.push(Math.abs(Math.log(predB / held.p.mcap_usd)));
+  }
+  hybridErr.sort((x, y) => x - y);
+  baseErr.sort((x, y) => x - y);
+  return { n: train.length, hybrid: median(hybridErr), catMedian: median(baseErr) };
 }
 
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const WRAPPED_WORD = /\b(wrapped|staked|staking)\b/i;
 const EXCHANGE_PREFIX = ['Binance', 'Coinbase', 'Bybit', 'Kraken', 'Bitget', 'OKX', 'Bitfinex', 'Gemini'];
-const PRODUCT_CATEGORIES = new Set(['Bridge', 'Canonical Bridge', 'Restaked BTC']);
+const INFRA_CATEGORIES = new Set(['CEX', 'Bridge', 'Canonical Bridge', 'Restaked BTC']);
 
-/**
- * A wrapped, staked or bridged product of a token that already trades is not
- * a launch candidate (WBTC is Bitcoin on Ethereum, not a protocol waiting on
- * a launch), and neither is a version pool of another protocol or an
- * exchange's own front. The fill rows are screened with the same shape of
- * rule the house used for its watchlist; watchlist rows themselves are
- * never screened out — the floor is guaranteed.
- */
-export function isProductOfTraded(p: Proto): boolean {
-  if (p.category !== null && PRODUCT_CATEGORIES.has(p.category)) return true;
+/** True when a row is infrastructure or a product of a traded token, not a launch candidate. */
+export function isInfraOrProduct(p: Proto): boolean {
+  if (p.category !== null && INFRA_CATEGORIES.has(p.category)) return true;
   if (VERSIONED.test(p.name) || WRAPPED_WORD.test(p.name)) return true;
   return EXCHANGE_PREFIX.some((x) => p.name.startsWith(x));
 }
 
-/** Watchlist first as a floor, then the highest implied values fill the board. */
+/** The board: every valued protocol that survives the ranking screen, in rank order. */
 export function selectBoard(scored: Scored[]): Scored[] {
-  const byValue = [...scored].sort((a, b) => b.implied - a.implied || b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : 1));
-  const chosen = new Map<string, Scored>();
-  for (const s of scored) if (s.onWatchlist) chosen.set(s.p.slug, s);
-  for (const s of byValue) {
-    if (chosen.size >= BOARD_SIZE) break;
-    if (!chosen.has(s.p.slug) && !isProductOfTraded(s.p)) chosen.set(s.p.slug, s);
-  }
-  return [...chosen.values()].sort((a, b) => b.implied - a.implied || b.p.tvl_usd - a.p.tvl_usd || (a.p.slug < b.p.slug ? -1 : 1));
+  return scored.filter((s) => s.onWatchlist || !isInfraOrProduct(s.p));
 }
 
 // ---- farm plans -----------------------------------------------------------
@@ -347,14 +436,19 @@ export interface Board {
     live_priced: number;
     watchlist_size: number;
     board_size: number;
-    global_median_multiple: number;
+    fit_slope: number;
+    loo_n: number;
+    loo_hybrid: number;
+    loo_catmedian: number;
   };
 }
 
 const round4 = (n: number) => Math.round(n * 10000) / 10000;
+const round2 = (n: number) => Math.round(n * 100) / 100;
 
 export function buildBoard(snap: Snap): Board {
-  const { scored, globalMedian, liveCount, preCount } = scoreAll(snap);
+  const { scored, fitB, trainCount, preCount } = scoreAll(snap);
+  const loo = looCheck(snap);
   const picked = selectBoard(scored);
   const rows: BoardRow[] = picked.map((s, i) => ({
     rank: i + 1,
@@ -381,10 +475,13 @@ export function buildBoard(snap: Snap): Board {
       as_of: snap.as_of,
       total_protocols: snap.protocols.length,
       pre_token: preCount,
-      live_priced: liveCount,
+      live_priced: trainCount,
       watchlist_size: snap.watchlist.length,
       board_size: rows.length,
-      global_median_multiple: round4(globalMedian),
+      fit_slope: round4(fitB),
+      loo_n: loo.n,
+      loo_hybrid: round2(loo.hybrid),
+      loo_catmedian: round2(loo.catMedian),
     },
   };
 }

@@ -51,18 +51,20 @@
     rows.forEach(function (r) {
       if (!(r.category in seen) && r.category !== '—') {
         seen[r.category] = 1;
-        var shr = Math.abs(r.raw - r.mult) > 0.02 ? ', raw ×' + r.raw.toFixed(3) : '';
+        var shr = r.raw > 0 && Math.abs(r.raw - r.mult) / r.mult > 0.05 ? ', line ×' + r.raw.toFixed(3) : '';
         parts.push('<span>' + esc(r.category) + ' ×' + r.mult.toFixed(3) + ' (' + r.comps + ' comps' + shr + ')</span>');
       }
-      if (r.comps >= 1 && r.raw > 0 && (!worst || (r.raw - r.mult) / r.raw > (worst.raw - worst.mult) / worst.raw)) worst = r;
+      if (r.comps >= 1 && r.raw > 0 && (!worst || Math.abs(r.mult - r.raw) / r.raw > Math.abs(worst.mult - worst.raw) / worst.raw)) worst = r;
     });
     parts.sort();
-    var example = worst ? ' Worked example from this board: ' + esc(worst.category) + ' has ' + worst.comps + ' live comparable' + (worst.comps === 1 ? '' : 's') + ', so its raw median ×' + worst.raw.toFixed(3) + ' is shrunk to the ×' + worst.mult.toFixed(3) + ' actually used — a single comparable never gets to crown the top of the board on its own.' : '';
+    var example = worst ? ' Worked example from this board: at ' + esc(worst.name) + '’s TVL the market line alone gives ×' + worst.raw.toFixed(3) + '; its category (' + esc(worst.category) + ', ' + worst.comps + ' traded comparable' + (worst.comps === 1 ? '' : 's') + ') prices ' + (worst.mult >= worst.raw ? 'above' : 'below') + ' that line, and after shrinkage the multiple actually used is ×' + worst.mult.toFixed(3) + ' — a thin category moves the line, it never replaces it.' : '';
+    var looFactorH = Math.exp(meta.loo_hybrid).toFixed(1), looFactorC = Math.exp(meta.loo_catmedian).toFixed(1);
     return '<section class="method"><h2>HOW THE VALUE IS BUILT</h2>' +
-      '<p><code>implied = TVL × category multiple × growth adj × age adj</code></p>' +
-      '<p>The multiple starts as the <b>median market-cap / TVL</b> of protocols in the same category whose token already trades, computed from this snapshot at run time (' + meta.live_priced + ' live comparables; all-market median ×' + meta.global_median_multiple.toFixed(3) + '). Each live ratio is winsorised at ×5 first — past the 95th percentile a ratio mostly reflects a tiny TVL denominator, not launch pricing. Then <b>every</b> category multiple is shrunk toward the all-market median as if the market contributed 9 extra comparables: used = (n × raw + 9 × global) / (n + 9). The prior is set where the confidence scale below turns “high” (10 comparables): under that bar, a category’s own median never outweighs the market prior. A deep category barely moves; a thin one is pulled hard toward the market, and every row shows its raw multiple, its used multiple and its comparable count, so the shrinkage is on the face of the board.' + example + ' Growth adj = 1 + clamp(7-day change, −30%, +50%) × 0.4 — one week moves value at most −12% / +20%. Age adj is a small step factor for time tracked with no token recorded: under 180 days ×0.90, under 2 years ×1.00, under 4 years ×1.06, beyond ×1.10, unknown listing date ×0.95.</p>' +
-      '<p class="note">Honest limits: the live comparables are protocols that already succeeded in launching, so multiples carry survivor bias and read as “the market-cap scale of a comparable launch”, never a promised FDV or airdrop. listed_at is when DefiLlama began tracking a protocol, not proof of its full token-free history. “Records no token” is what the snapshot says — a protocol may still have a token its record does not carry. All ' + meta.pre_token + ' pre-token protocols are valued; the 40 watchlist names are guaranteed a seat, and the rest of the board is filled by implied value after screening out wrapped, staked or bridged products of tokens that already trade, version pools of other protocols, and exchange fronts — WBTC is Bitcoin on Ethereum, not a launch candidate.</p>' +
-      '<div class="mults">Category multiples on this board: ' + parts.join('') + '</div></section>';
+      '<p><code>implied = exp( market line + category layer ) × growth adj × age adj</code></p>' +
+      '<p>Layer one is a <b>market-wide line</b> fitted at run time on the ' + meta.live_priced + ' protocols in this snapshot whose token already trades and that carry both a market cap and a TVL: log(market cap) against log(TVL), least squares, slope ×' + meta.fit_slope.toFixed(2) + '. The slope is well under 1 — across this snapshot market cap grows slower than TVL — so a flat “multiple × TVL” rule would systematically inflate the largest protocols and deflate the small ones; the line is what corrects that. Layer two is a <b>category adjustment</b>: each category’s traded protocols sit some distance above or below the line, and that median distance is applied shrunk by n / (n + 9), where n is the category’s comparable count — one comparable keeps a tenth of its category’s distance, fifteen keep five eighths, and a category with no traded comparable sits exactly on the line. The prior 9 is set where the confidence scale below turns “high” (10 comparables). Every row shows the multiple the line alone implies at its TVL, the multiple actually used, and its comparable count, so both layers are on the face of the board.' + example + ' Growth adj = 1 + clamp(7-day change, −30%, +50%) × 0.4 — one week moves value at most −12% / +20%. Age adj is a small step factor for time tracked with no token recorded: under 180 days ×0.90, under 2 years ×1.00, under 4 years ×1.06, beyond ×1.10, unknown listing date ×0.95.</p>' +
+      '<p><b>Self-check, computed from this same snapshot:</b> the program re-prices each of the ' + meta.loo_n + ' traded protocols with a fit that never saw it (leave-one-out). This two-layer model’s median error is ×' + looFactorH + '; the simpler category-median model it replaced scores ×' + looFactorC + ' on the identical test. Both numbers are recomputed on every run from the snapshot itself — check them in lib/model.ts, function looCheck.</p>' +
+      '<p class="note">Honest limits: the traded comparables are protocols that already succeeded in launching, so the fit carries survivor bias and reads as “the market-cap scale of a comparable launch”, never a promised FDV or airdrop. listed_at is when DefiLlama began tracking a protocol, not proof of its full token-free history. “Records no token” is what the snapshot says — a protocol may still have a token its record does not carry. All ' + meta.pre_token + ' pre-token protocols are valued by the model; this board ranks ' + meta.board_size + ' of them. Centralised exchanges and bridge infrastructure are priced but not ranked — an exchange’s TVL is customer balances, not protocol deposits, and a bridge’s product is a token that already trades — and the same screen drops wrapped, staked or versioned products of traded tokens: WBTC is Bitcoin on Ethereum, not a launch candidate. The 40 watchlist names are never screened.</p>' +
+      '<div class="mults">Category multiples on this board (at each row’s own TVL the line differs, so these are the multiples of the first row met in each category): ' + parts.join('') + '</div></section>';
   }
 
   function controlsHtml() {
@@ -115,18 +117,19 @@
       '<td class="hideS">' + esc(r.category) + '<br><span class="slug">' + esc(shortChains(r.chains)) + '</span></td>' +
       '<td class="num mono">' + money(r.tvl) + '</td>' +
       '<td class="num mono">' + chg + '</td>' +
-      '<td class="num mono">×' + r.mult.toFixed(3) + '<br><span class="conf-' + r.conf + '">' + (Math.abs(r.raw - r.mult) > 0.02 ? 'raw ×' + r.raw.toFixed(3) + ' · ' : '') + r.comps + ' comps · ' + r.conf + '</span></td>' +
+      '<td class="num mono">×' + r.mult.toFixed(3) + '<br><span class="conf-' + r.conf + '">' + (r.raw > 0 && Math.abs(r.raw - r.mult) / r.mult > 0.05 ? 'line ×' + r.raw.toFixed(3) + ' · ' : '') + r.comps + ' comps · ' + r.conf + '</span></td>' +
       '<td class="num val">' + money(r.implied) + '</td>' +
       '<td><span class="badge ' + r.verdict + '">' + r.verdict.toUpperCase() + '</span></td></tr>';
   }
 
   function detailHtml(r) {
     var gf = gFactor(r.chg), af = aFactor(r.age);
+    var catF = r.raw > 0 ? (r.mult / r.raw) : 1;
     var steps = r.steps.map(function (s) { return '<li>' + esc(s) + '</li>'; }).join('');
     return '<section class="detail" id="detail"><button class="close" id="closeBtn">Close ✕</button>' +
       '<h3>' + esc(r.name) + ' <span class="badge ' + r.verdict + '">' + r.verdict.toUpperCase() + '</span>' + (r.wl ? ' <span class="badge wl">WATCHLIST</span>' : '') + '</h3>' +
       '<div class="sub">Rank #' + r.rank + ' · ' + esc(r.category) + ' · chains: ' + esc(r.chains) + ' · tracked ' + (r.age === null ? 'date unreported' : r.age + ' days') + ' with no token recorded</div>' +
-      '<div class="breakdown">TVL <b>' + money(r.tvl) + '</b> × multiple <b>×' + r.mult.toFixed(3) + '</b> (raw category median ×' + r.raw.toFixed(3) + ', shrunk toward the all-market median because the category has ' + r.comps + ' live comparables, ' + r.conf + ' confidence) × growth adj <b>×' + gf.toFixed(3) + '</b> × age adj <b>×' + af.toFixed(2) + '</b> = implied <b>' + money(r.implied) + '</b></div>' +
+      '<div class="breakdown">Market line at TVL <b>' + money(r.tvl) + '</b>: <b>' + money(Math.round(r.tvl * r.raw)) + '</b> (line multiple ×' + r.raw.toFixed(3) + ') × category layer <b>×' + catF.toFixed(3) + '</b> (' + esc(r.category) + ' has ' + r.comps + ' traded comparables, ' + r.conf + ' confidence; used multiple ×' + r.mult.toFixed(3) + ') × growth adj <b>×' + gf.toFixed(3) + '</b> × age adj <b>×' + af.toFixed(2) + '</b> = implied <b>' + money(r.implied) + '</b></div>' +
       '<div>Farm plan — concrete steps, each with its cost and time:</div><ol class="steps">' + steps + '</ol></section>';
   }
 
