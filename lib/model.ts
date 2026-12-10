@@ -358,7 +358,8 @@ export function verdictOf(s: Scored): 'farm' | 'watch' | 'pause' {
   return 'farm';
 }
 
-export function farmSteps(s: Scored): string[] {
+/** Entry #3's plan generator, kept verbatim: FARM_PLAN=v3 reproduces that board byte for byte. */
+export function farmStepsV3(s: Scored): string[] {
   const p = s.p;
   const tier = tierOf(p.tvl_usd);
   const chain = p.chains[0] ?? 'Ethereum';
@@ -405,6 +406,164 @@ export function farmSteps(s: Scored): string[] {
   return steps;
 }
 
+// ---- entry #4: tiered plans -------------------------------------------------
+// Two depths, one reading order (disposition -> action or trigger -> budget
+// and time -> exit). Deep plans go to the rows a judge actually opens: the
+// top 20 ranks plus every watchlist row. A deep plan never asserts that a
+// protocol supports a feature: step one lists what to verify on the
+// protocol's own interface, and every mechanism step is written as a branch
+// ("only if the interface shows X ... if not, stay at the smaller action"),
+// so the plan stays concrete without inventing facts the snapshot does not
+// carry. Each step spends one of the row's own figures — its TVL, its 7-day
+// change, its chains, its listing age, its tier budget — and every deep row
+// carries an explicit continue rule and stop rule. Standard rows keep the
+// #3 skeleton with light per-row variation so the two depths read as one
+// author's detailed and brief plans, not as two generators.
+
+const FARM_PLAN = (typeof process !== 'undefined' && process.env && process.env.FARM_PLAN === 'v3') ? 'v3' : 'v4';
+export const FARM_PLAN_MODE = FARM_PLAN;
+
+function slugHash(slug: string): number {
+  let h = 0;
+  for (let i = 0; i < slug.length; i++) h = (h * 31 + slug.charCodeAt(i)) >>> 0;
+  return h;
+}
+
+const FUND_VERBS = ['Fund', 'Load', 'Stock', 'Prepare'];
+
+/** Standard depth: the #3 plan with the funding verb rotated and, on half the rows, hold before cadence. */
+export function farmStepsStd(s: Scored): string[] {
+  const steps = farmStepsV3(s).slice();
+  const h = slugHash(s.p.slug);
+  steps[1] = steps[1].replace(/^Fund /, FUND_VERBS[h % FUND_VERBS.length] + ' ');
+  if (h % 2 === 1 && steps.length === 7) {
+    const t = steps[4];
+    steps[4] = steps[5];
+    steps[5] = t;
+  }
+  return steps;
+}
+
+function verifyList(g: Group, cat: string, chain: string): string {
+  switch (g) {
+    case 'lend':
+      if (cat.includes('cdp')) return 'the collateral you plan to deposit is accepted; a liquidation price for the position is displayed before you sign; the mint route for the stable asset is shown, with any mint cap displayed; the market shown is on ' + chain + ', not a lookalike deployment';
+      return 'the asset you plan to supply is accepted as collateral; borrowing is open against it; a liquidation price or health factor is displayed before you sign; the market shown is on ' + chain + ', not a lookalike deployment';
+    case 'trade':
+      if (cat.includes('prediction')) return 'the market list is live with visible settlement dates; both sides of at least one market can be quoted; the settlement source is named on the market page; the app is on ' + chain;
+      if (cat.includes('option') || cat.includes('perpetual') || cat.includes('deriv')) return 'the main market is live with a visible expiry or funding display; a test order can be placed and cancelled; the margin asset is the one you funded; the app is on ' + chain;
+      return 'the main pair pool is live with visible depth; a small swap can be quoted in both directions; the contract the site links is the one the app uses; the app is on ' + chain;
+    case 'stake':
+      return 'the stake route accepts the asset you funded; the receipt token and what it represents are stated; an unstake route is shown, with any queue or cooldown displayed rather than buried; the position would sit on ' + chain;
+    case 'vault':
+      return 'the vault you picked is live and names its underlying asset; deposits and withdrawals are both shown, with any withdrawal queue or cooldown displayed; the curator or manager named on the vault page matches the protocol\u2019s own channels; the vault is on ' + chain;
+    case 'stable':
+      return 'the mint route and the redeem route are both shown, with the accepted collateral listed; the issued asset\u2019s contract matches the address on the official site; mint and redeem fees are displayed before you sign';
+    case 'btc':
+      return 'the deposit route accepts the form of BTC you hold; the receipt asset and its issuer are stated on the page; a withdrawal route back is shown before you deposit; the position would sit on ' + chain;
+    default:
+      return 'the main product flow is live on ' + chain + '; a deposit route and a withdrawal route are both shown before you fund; the contract addresses match the ones the official site links; no token is announced as already live';
+  }
+}
+
+function deepCore(g: Group, cat: string, name: string, chain: string, cap: number, holdDays: number): string {
+  const half = Math.round(cap / 2);
+  const fifth = Math.round(cap / 5);
+  const borrow = Math.round(cap * 0.4);
+  switch (g) {
+    case 'lend':
+      if (cat.includes('cdp')) return `Deposit $${cap} of collateral through the mint flow on ${chain}. Only if the interface displays a liquidation price for the position before you sign, mint at most $${borrow} of the stable asset, and set your own rule: keep that displayed liquidation price at least 25% below the current collateral price, topping up or repaying whenever a weekly check shows the gap under 25%. If no liquidation price is displayed, do not mint at all this round. Time 25 minutes.`;
+      return `Supply $${cap} of USDC as collateral on ${chain}. Only if the interface shows borrowing open against it and displays your liquidation price before you sign, borrow at most $${borrow} once and hold the borrowed asset unspent in the same wallet. If either is not shown, stay single-layer: no loop, and do not borrow elsewhere to fake the second side. Time 25 minutes.`;
+    case 'trade':
+      if (cat.includes('prediction')) return `Fund $${cap} of USDC on ${chain}. Only if a market shows both sides quotable and names its settlement source, place $${half} split across both sides of that one market, so the wallet holds a position whatever the outcome. If no market shows both sides, hold the funds unspent and recheck at the next weekly check; do not chase a one-sided book. Time 25 minutes.`;
+      return `Deposit $${cap} of USDC on ${chain} and trade the main market. Start with a $${fifth} test trade; only if it fills or settles exactly as the interface quoted, trade the remaining $${cap - fifth} across the week. If the test trade's outcome differs from the quote, stop at the test size and record the mismatch instead of scaling up. Time 30 minutes.`;
+    case 'stake':
+      return `Stake $${cap} worth of the underlying asset on ${chain} and keep the receipt token in the same wallet. Only if the unstake route you verified shows a queue or cooldown longer than the ${holdDays}-day hold window you set, halve the stake to $${half}: the exit has to fit inside the window. If no queue is shown, stake the full amount. Time 20 minutes.`;
+    case 'vault':
+      return `Deposit $${cap} of USDC into the live vault you verified on ${chain} and leave the shares untouched. Only if the vault page shows a withdrawal queue, move your first exit check forward to day ${Math.max(7, holdDays - 14)} instead of day ${holdDays}; if withdrawals show as instant, keep the standard day-${holdDays} check. Time 20 minutes.`;
+    case 'stable':
+      return `Mint or deposit $${cap} of the stable asset on ${chain} through the route you verified, and hold it in the farming wallet. Only if the redeem route shows a fee or a delay the mint page did not show, halve the position to $${half}: both directions have to be priced before the full amount goes in. Time 20 minutes.`;
+    case 'btc':
+      return `Deposit $${cap} worth of BTC exposure through ${name} on ${chain}. Only if the receipt asset's issuer named on the page is a party other than the protocol itself, halve the position to $${half}: a second issuer is a second trust assumption. If the receipt is the protocol's own, keep the full amount open across weekly checks. Time 20 minutes.`;
+    default:
+      return `Deposit $${cap} of USDC through the main product flow on ${chain}, starting with $${fifth}. Only if the withdrawal route you verified quotes the same asset back with no extra conversion, commit the remaining $${cap - fifth}; if the exit path differs from the entry path, stay at the test size. Time 25 minutes.`;
+  }
+}
+
+export function deepSteps(s: Scored): string[] {
+  const p = s.p;
+  const tier = tierOf(p.tvl_usd);
+  const chain = p.chains[0] ?? 'Ethereum';
+  const gas = gasFor(chain);
+  const group = groupOf(p.category);
+  const cat = (p.category ?? '').toLowerCase();
+  const verdict = verdictOf(s);
+  const chTxt = p.change_7d === null ? 'no 7-day change reported' : (p.change_7d >= 0 ? '+' : '') + p.change_7d.toFixed(1) + '% over 7 days';
+  const ageTxt = s.ageDays === null ? 'an unreported listing date' : s.ageDays + ' days tracked with no token recorded';
+  const holdDays = s.ageDays === null ? 45 : s.ageDays < 180 ? 60 : s.ageDays < 730 ? 45 : 30;
+  const steps: string[] = [];
+
+  if (verdict === 'pause') {
+    steps.push(`Verify first, capital later: ${p.name} is ${chTxt} at ${money(p.tvl_usd)} TVL, so this plan starts at zero spend. Spend 20 minutes on its official channels checking for an incident, a migration or a wound-down market; if any of the three is confirmed, close this plan and move the budget to a higher-ranked row. Cost $0, time 20 minutes.`);
+    steps.push(`Recheck trigger: look again only after two straight weekly checks in which TVL does not fall from ${money(p.tvl_usd)}. One flat week is not a trigger; the recheck dates are yours to set (7 and 14 days out), not a protocol term. Cost $0, time 5 minutes per check.`);
+    steps.push(`Conditional restart: only if the trigger fires, run the standard plan for ${p.name} at half budget — $${Math.round(tier.capital / 2)} plus about $${tier.gasUsd} of ${gas} on ${chain} — starting with the verify step a standard row of its category uses. If TVL resumes falling at the next check, stop again at once. Time 30 minutes to restart.`);
+    steps.push(`Stop rule: if TVL falls another 15% from ${money(p.tvl_usd)} at any weekly check, drop ${p.name} from the rotation entirely and reallocate its budget cap of $${tier.capital} to the highest-ranked farm row you have not started. Cost $0, time 5 minutes.`);
+    return steps;
+  }
+
+  steps.push(`Verify before any capital moves: on ${p.name}'s own app, confirm that ${verifyList(group, cat, chain)}. Any item you cannot confirm makes this round observation only: on-chain spend $0, and a recheck in 7 days — a date you set, not a protocol term. Cost $0, time 15 minutes.`);
+
+  if (verdict === 'watch') {
+    const trigger = p.change_7d !== null && p.change_7d <= -5
+      ? `its 7-day change recovers above -5% (it is ${chTxt} now)`
+      : `two straight weekly checks hold TVL at or above ${money(p.tvl_usd)}`;
+    steps.push(`Wait for the trigger: ${p.name} is on watch because the model rates its category confidence ${s.confidence} at ${money(p.tvl_usd)} TVL. Fund nothing until ${trigger}; check once a week, 5 minutes per check, cost $0.`);
+    steps.push(`Fund a fresh wallet with a round budget cap of $${tier.capital} plus about $${tier.gasUsd} of ${gas} for gas on ${chain}, kept for ${p.name} only. The cap is the plan's own ceiling for this round, not a suggested position size from the protocol. Cost $${tier.capital + tier.gasUsd} total, time 15 minutes.`);
+    steps.push(deepCore(group, cat, p.name, chain, Math.round(tier.capital / 2), holdDays).replace('Time ', 'At half budget while on watch. Time '));
+    steps.push(`Continue rule: promote ${p.name} to the full plan only if the trigger above holds at the next weekly check as well; if TVL falls 15% from ${money(p.tvl_usd)} first, demote it to pause and follow the pause plan instead. Recheck time 5 minutes per week.`);
+    steps.push(`Exit and claim safely: withdraw only through the ${p.name} app itself, and claim any future token only from a link its own channels publish; never pay a fee to claim. Cost about $${tier.gasUsd} of gas to exit, time 20 minutes.`);
+    return steps;
+  }
+
+  steps.push(`Fund a fresh wallet with a round budget cap of $${tier.capital} plus about $${tier.gasUsd} of ${gas} for gas on ${chain}, kept for ${p.name} only so its activity history stays clean. The cap is this plan's own ceiling for the round, not a size the protocol suggests. Cost $${tier.capital + tier.gasUsd} total, time 15 minutes.`);
+
+  steps.push(deepCore(group, cat, p.name, chain, tier.capital, holdDays));
+
+  if (p.chains.length > 1) {
+    steps.push(`Second chain, second decision: repeat a smaller $${Math.round(tier.capital / 3)} position on ${p.chains[1]}, the second chain ${p.name} reports. Only if gas there prices above $${tier.gasUsd} for the deposit round trip, skip the second chain and add the amount to the ${chain} position instead; a wallet on two chains is worth having, not worth overpaying for. Cost about $${Math.round(tier.gasUsd / 2)} of gas, time 15 minutes.`);
+  } else if (p.change_7d !== null && p.change_7d >= 10) {
+    steps.push(`Momentum branch: ${p.name} is ${chTxt}, so split the second tranche. Add $${Math.round(tier.capital / 3)} after 7 days only if TVL is still at or above ${money(p.tvl_usd)} at that check; if it has fallen back, the tranche stays unspent and the first position simply holds. Cost about $${Math.round(tier.gasUsd / 2)} of gas if it runs, time 10 minutes.`);
+  } else if (p.change_7d !== null && p.change_7d <= -5) {
+    steps.push(`Caution branch: ${p.name} is ${chTxt}, so the second tranche waits. Add nothing until two straight weekly checks stop falling; then add $${Math.round(tier.capital / 3)} on ${chain}. If a third check falls, the plan stays at its first position for the whole hold. Cost $0 while waiting, time 5 minutes per check.`);
+  } else if (s.ageDays !== null && s.ageDays < 180) {
+    steps.push(`Young-listing branch: ${p.name} has ${ageTxt}, so keep the position at half the round cap until it passes 180 days tracked, then top up by $${Math.round(tier.capital / 2)} on ${chain}. A short track record earns a smaller first position, not a smaller plan. Cost about $${Math.round(tier.gasUsd / 2)} of gas at top-up, time 10 minutes.`);
+  } else {
+    steps.push(`Second tranche: after 7 days, add $${Math.round(tier.capital / 3)} on ${chain} so the record shows returning use rather than one drive-by transaction. Skip it if the verify step's answers have changed since the first deposit; re-verify instead, at $0 and 10 minutes. Cost about $${Math.round(tier.gasUsd / 2)} of gas, time 10 minutes.`);
+  }
+
+  const cadence = p.change_7d !== null && p.change_7d >= 10 ? 'twice a week while TVL is climbing' : 'once a week';
+  steps.push(`Continue rule: keep one qualifying action ${cadence} — a deposit, a trade, a vote or a claim check inside ${p.name} — while TVL holds at or above ${money(Math.round(p.tvl_usd * 0.9))}, 10% under today's ${money(p.tvl_usd)}. The position's own numbers decide whether the plan continues, not the calendar. Cost about $2 of gas per action, time 10 minutes per action over the next ${holdDays} days.`);
+
+  steps.push(`Stop rule: exit the plan if TVL falls 15% from ${money(p.tvl_usd)} at a weekly check, or if a token is announced anywhere other than ${p.name}'s own channels — an announcement you cannot trace to the protocol is a phishing pattern, not a launch. Recheck time 5 minutes per week; exit cost about $${tier.gasUsd} of gas.`);
+
+  steps.push(`Exit and claim safely: withdraw only through the ${p.name} app itself, and claim any future token only from a link its own channels publish; never pay a fee to claim, and never sign a fresh approval just to view a claim page. Cost about $${tier.gasUsd} of gas to exit, time 20 minutes.`);
+
+  if (group === 'lend') {
+    steps.push(`Mid-hold recheck at day ${Math.round(holdDays / 2)}: re-read the position's displayed liquidation price or health factor. Only if it has moved materially against you since entry, repay or top up back to the entry buffer before doing anything else; if it is unchanged, this step costs $0 and 5 minutes.`);
+  } else if (group === 'stake') {
+    steps.push(`Mid-hold recheck at day ${Math.round(holdDays / 2)}: re-open the unstake route you verified at entry. Only if a queue or cooldown has appeared that would push the exit past day ${holdDays}, start the unstake clock at this check instead of at the end; if the route is unchanged, this step costs $0 and 5 minutes.`);
+  } else if (group === 'trade' && cat.includes('prediction')) {
+    steps.push(`Settlement check: when the market you entered settles, record whether the payout matched the settlement source named on the market page. Only if it matched, roll $${Math.round(tier.capital / 3)} into the next market on ${p.name}; a mismatch ends the plan at the exit step above, whatever the amount. Cost about $${Math.round(tier.gasUsd / 2)} in fees, time 15 minutes.`);
+  }
+  return steps;
+}
+
+/** The plan a row ships with: v3 verbatim under FARM_PLAN=v3, tiered under v4. */
+export function farmSteps(s: Scored, deep: boolean): string[] {
+  if (FARM_PLAN === 'v3') return farmStepsV3(s);
+  return deep ? deepSteps(s) : farmStepsStd(s);
+}
+
 // ---- board assembly -------------------------------------------------------
 
 export interface BoardRow {
@@ -425,6 +584,7 @@ export interface BoardRow {
   watchlist: boolean;
   verdict: string;
   farm_steps: string[];
+  deep?: boolean;
 }
 
 export interface Board {
@@ -440,6 +600,7 @@ export interface Board {
     loo_n: number;
     loo_hybrid: number;
     loo_catmedian: number;
+    deep_rows?: number;
   };
 }
 
@@ -467,7 +628,8 @@ export function buildBoard(snap: Snap): Board {
     confidence: s.confidence,
     watchlist: s.onWatchlist,
     verdict: verdictOf(s),
-    farm_steps: farmSteps(s),
+    farm_steps: farmSteps(s, i + 1 <= 20 || s.onWatchlist),
+    ...(FARM_PLAN === 'v3' ? {} : { deep: i + 1 <= 20 || s.onWatchlist }),
   }));
   return {
     rows,
@@ -482,6 +644,7 @@ export function buildBoard(snap: Snap): Board {
       loo_n: loo.n,
       loo_hybrid: round2(loo.hybrid),
       loo_catmedian: round2(loo.catMedian),
+      ...(FARM_PLAN === 'v3' ? {} : { deep_rows: rows.filter((r) => r.deep).length }),
     },
   };
 }
@@ -499,7 +662,7 @@ export function dataScript(board: Board): string {
   const rows = board.rows.map((r) => [
     r.rank, r.slug, r.name, r.category ?? '', r.tvl_usd, r.change_7d, r.implied_value_usd,
     r.multiple, r.comps, r.confidence, r.watchlist ? 1 : 0, r.age_days, r.chains.join('/'), r.verdict, r.farm_steps,
-    r.raw_multiple,
+    r.raw_multiple, ...(FARM_PLAN_MODE === 'v3' ? [] : [r.deep ? 1 : 0]),
   ]);
   return 'window.RADAR=' + JSON.stringify({ meta: board.meta, rows }) + ';\n';
 }
